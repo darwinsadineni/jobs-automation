@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { setCheckbox } from "./checkbox";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { chromium, type Browser, type BrowserContext, type Page, type Frame, type Response } from "playwright-core";
@@ -86,17 +87,28 @@ async function gotoResilient(page: Page, url: string): Promise<Response | null> 
  *  (a closed Greenhouse posting redirects to the board, whose keyword/department
  *  filters would otherwise look like a fillable form). */
 function looksLikeApplicationForm(form: ExtractedForm): boolean {
-  const fs = form.fields;
-  if (fs.length === 0) return false;
   const lab = (f: ApplyField) => (f.label || "").toLowerCase();
+  // Widgets on a job-description page that are NOT the application: job alerts,
+  // "save to job cart", newsletters, talent communities, search boxes. An email
+  // box among them (Phenom "notify me of similar jobs") must not count.
+  const NOISE = /job (cart|alert)|save .{0,80}(job|to)|notify me|similar jobs|subscribe|newsletter|talent (community|network|pool)|(job )?alerts?\b|keep me (updated|informed)|join our|\bsearch\b/i;
+  const fs = form.fields.filter((f) => !NOISE.test(lab(f)));
+  if (fs.length === 0) return false;
   const hasFile = fs.some((f) => f.type === "file");
+  if (hasFile) return true; // a resume upload: clearly an application
   const hasEmail = fs.some((f) => f.type === "email" || /e-?mail/.test(lab(f)));
-  const hasAppish = fs.some((f) => /first name|last name|full name|resume|résumé|\bcv\b|cover letter|phone|linkedin|github|why |portfolio|sponsorship|relocat/.test(lab(f)));
-  if (hasFile || hasEmail || hasAppish) return true; // clearly an application
+  const hasName = fs.some((f) => /first name|last name|full name|given name|family name|^name\b/.test(lab(f)));
+  const hasPhone = fs.some((f) => f.type === "tel" || /phone|mobile/.test(lab(f)));
+  const hasTerms = fs.some((f) => f.type === "checkbox" && /terms|privacy|agree|accept|consent/.test(lab(f)));
+  // Email-first application flows (Oracle Cloud, Walmart): email + terms, then Continue.
+  if (hasEmail && (hasName || hasPhone || hasTerms)) return true;
+  const hasAppish = fs.some((f) => /resume|résumé|\bcv\b|cover letter|linkedin|github|why |portfolio|sponsorship|relocat|work authori|salary/.test(lab(f)));
+  if (hasAppish || hasName) return true;
   const allSearch = fs.every(
     (f) => /search|buscar|filtr|keyword|palabra|department|departa|office|oficina|location|ubicaci|remote|category|categor/.test(lab(f)) || /filter|search|keyword/.test((f.nativeId || "").toLowerCase()),
   );
   if (allSearch) return false; // a job-board search/filter form
+  if (hasEmail && fs.length <= 2) return false; // a lone email box (alerts / talent community), not an application
   if (fs.length <= 3 && fs.every((f) => !f.required)) return false; // too sparse + all optional = not an app form
   return true;
 }
@@ -156,7 +168,47 @@ declare global {
 }
 const SESSIONS: Map<string, Session> = (globalThis.__coApplySessions ??= new Map());
 
+// LOCAL FORK: auto-apply runs the browser headless and shows it inside the web
+// UI (live view) instead of opening a Chrome window on the desktop.
+declare global {
+  // eslint-disable-next-line no-var
+  var __coApplyHeadless: boolean | undefined;
+  // eslint-disable-next-line no-var
+  var __coHeadlessBrowser: Browser | undefined;
+  // eslint-disable-next-line no-var
+  var __coHeadlessUA: string | undefined;
+}
+export function setApplyHeadless(on: boolean) {
+  globalThis.__coApplyHeadless = on;
+}
+async function headlessBrowser(): Promise<Browser> {
+  const b = globalThis.__coHeadlessBrowser;
+  if (b && b.isConnected()) return b;
+  const { HEADED_APPLY_LAUNCH, BUNDLED_HEADED_LAUNCH } = await applyLaunch();
+  const opts = (l: ApplyLaunch): ApplyLaunch => ({ ...l, headless: true, args: [...(l.args || []).filter((a) => !a.startsWith("--window-position")), "--disable-blink-features=AutomationControlled"] });
+  let nb: Browser;
+  try {
+    nb = await chromium.launch(opts(HEADED_APPLY_LAUNCH));
+  } catch {
+    try {
+      nb = await chromium.launch(opts(BUNDLED_HEADED_LAUNCH));
+    } catch {
+      throw new Error("The apply feature needs Google Chrome. Install Chrome (or run: npx playwright install chromium) and try again.");
+    }
+  }
+  // Headless Chrome announces itself as "HeadlessChrome"; present a normal UA.
+  const ver = nb.version().split(" ").pop() || nb.version();
+  globalThis.__coHeadlessUA = `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${ver} Safari/537.36`;
+  globalThis.__coHeadlessBrowser = nb;
+  return nb;
+}
+function contextOptions(browser: Browser) {
+  const headless = browser === globalThis.__coHeadlessBrowser;
+  return { viewport: { width: 1280, height: 900 }, ...(headless && globalThis.__coHeadlessUA ? { userAgent: globalThis.__coHeadlessUA, locale: "en-US" } : {}) };
+}
+
 async function headedBrowser(): Promise<Browser> {
+  if (globalThis.__coApplyHeadless) return headlessBrowser();
   const b = globalThis.__coHeadedBrowser;
   if (b && b.isConnected()) return b;
   const { HEADED_APPLY_LAUNCH, BUNDLED_HEADED_LAUNCH } = await applyLaunch();
@@ -185,6 +237,9 @@ function scheduleIdleClose() {
       const b = globalThis.__coHeadedBrowser;
       globalThis.__coHeadedBrowser = undefined;
       void b?.close().catch(() => {});
+      const h = globalThis.__coHeadlessBrowser;
+      globalThis.__coHeadlessBrowser = undefined;
+      void h?.close().catch(() => {});
     }
   }, 5 * 60_000);
 }
@@ -204,10 +259,10 @@ async function nudgeScroll(page: Page): Promise<void> {
   await page.evaluate(() => window.scrollTo(0, 0)).catch(() => {});
 }
 
-type OpenedApplySession = { id: string; title: string; fields: ApplyField[]; shots: string[]; issues: ApplyIssue[]; needsDrive?: boolean };
+type OpenedApplySession = { id: string; title: string; fields: ApplyField[]; shots: string[]; issues: ApplyIssue[]; needsDrive?: boolean; loginWall?: boolean };
 type UnsupportedApplySession = { unsupported: { vendor: string; label: string; postingUrl: string }; message: string };
 
-export async function openSession(url: string, cliId?: string, forceAgent?: boolean, noApplyBtn?: boolean): Promise<OpenedApplySession | UnsupportedApplySession> {
+export async function openSession(url: string, cliId?: string, forceAgent?: boolean, noApplyBtn?: boolean, opts: { keepLoginWall?: boolean } = {}): Promise<OpenedApplySession | UnsupportedApplySession> {
   // Workday, iCIMS, and UKG have no in-app fill. Refuse before Chrome starts.
   const blockedAts = await unsupportedInAppAts(url);
   if (blockedAts) return { unsupported: blockedAts, message: unsupportedAtsMessage(blockedAts.label) };
@@ -217,7 +272,7 @@ export async function openSession(url: string, cliId?: string, forceAgent?: bool
   prune();
   if (globalThis.__coIdleTimer) clearTimeout(globalThis.__coIdleTimer); // someone's active
   const browser = await headedBrowser();
-  const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const context = await browser.newContext(contextOptions(browser));
   await installApplyEgressGuard(context);
   context.setDefaultTimeout(8000); // no single action hangs the whole open/fill
   const page = await context.newPage();
@@ -267,6 +322,8 @@ export async function openSession(url: string, cliId?: string, forceAgent?: bool
   const formSel = 'form input, form textarea, input[type=file], [role=combobox], [class*="application-form" i], #application_form';
   await Promise.race(page.frames().map((f) => f.waitForSelector(formSel, { timeout: 12_000 }).catch(() => null))).catch(() => {});
   await page.waitForTimeout(1200);
+  // Banners often appear late (after hydrate): dismiss again, least access.
+  if (!consentIssues.length) consentIssues.push(...(await dismissConsent(page)));
   await dropNewTabs(page); // make any "Apply" link/popup navigate in OUR tab
   const settledAts = await unsupportedInAppAts(page.url());
   if (settledAts) {
@@ -347,11 +404,14 @@ export async function openSession(url: string, cliId?: string, forceAgent?: bool
     // Driveable (controls present, not a hard block) + we have an agent → KEEP the
     // session open and hand off to the STREAMED drive route, so the user watches
     // the agent reach the form live (/api/apply/drive). Otherwise abort.
-    if (cliId && why.code === "no-form") {
+    // Local fork: auto-apply (opts.keepLoginWall) signs in / creates the
+    // account itself (autoapply/accounts.ts), so it keeps a sign-in page open too.
+    const keepWall = !!opts.keepLoginWall && why.code === "login-wall";
+    if ((cliId && why.code === "no-form") || keepWall) {
       const id = `apply-${crypto.randomUUID()}`;
       const title = form.title || (await page.title().catch(() => "")) || "Application";
       SESSIONS.set(id, { id, url, title, fields: [], context, page, frame, createdAt: Date.now(), formShot: shots[shots.length - 1] });
-      return { id, title, fields: [], shots, issues: [], needsDrive: true };
+      return { id, title, fields: [], shots, issues: [], needsDrive: true, loginWall: keepWall };
     }
     return abort(why.message);
   }
@@ -390,7 +450,7 @@ export async function newDrivePage(url: string): Promise<{ page: Page; context: 
   await assertSafeApplyUrl(url);
   if (globalThis.__coIdleTimer) clearTimeout(globalThis.__coIdleTimer);
   const browser = await headedBrowser();
-  const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const context = await browser.newContext(contextOptions(browser));
   await installApplyEgressGuard(context);
   context.setDefaultTimeout(8000);
   const page = await context.newPage();
@@ -576,32 +636,8 @@ export async function fillSession(
         });
       } else if (meta.type === "checkbox") {
         const want = ["true", "1", "yes", "on", "checked"].includes(value.toLowerCase());
-        let done = false;
-        try {
-          await loc.setChecked(want, { timeout: 3000 });
-          done = true;
-        } catch {
-          // custom-styled checkbox with a hidden real <input> → click its label
-          // (native toggle + React onChange) or force as a last resort.
-          if ((await loc.isChecked().catch(() => false)) === want) {
-            done = true;
-          } else {
-            const cid = await loc.getAttribute("id").catch(() => null);
-            const lab = cid ? s.frame.locator(`label[for="${cssAttr(cid)}"]`).first() : null;
-            if (lab && (await lab.count())) {
-              await lab.click().catch(() => {});
-              done = true;
-            } else {
-              try {
-                await loc.check({ force: true });
-                done = true;
-              } catch {
-                /* leave for the user */
-              }
-            }
-          }
-        }
-        gaveUp = !done;
+        // Hidden inputs with a drawn box, labels holding links: see checkbox.ts.
+        gaveUp = !(await setCheckbox(s.frame, loc, want));
       } else if (meta.type === "radio") {
         const r = s.frame.locator(`[data-co-field="${cssAttr(fid)}"][data-co-option="${cssAttr(value)}"]`).first();
         await r.check({ timeout: 3000 }).catch(async () => {

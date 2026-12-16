@@ -100,7 +100,7 @@ export function PipelineView({
   const pMin = parseFloat(params.get("min") ?? "");
   const minFilter: number | null = Number.isFinite(pMin) ? pMin : null;
   const pSort = params.get("sort") ?? "";
-  const sortKey: SortKey = (SORT_KEYS as readonly string[]).includes(pSort) ? (pSort as SortKey) : "score";
+  const sortKey: SortKey = (SORT_KEYS as readonly string[]).includes(pSort) ? (pSort as SortKey) : "date"; // local fork: newest first unless a column is picked
   const sortDir: 1 | -1 = params.get("dir") === "1" ? 1 : -1;
   const sort = { key: sortKey, dir: sortDir };
 

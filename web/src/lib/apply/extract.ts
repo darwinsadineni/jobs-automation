@@ -124,10 +124,18 @@ export async function extractForm(ctx: Page | Frame): Promise<ExtractedForm> {
       const tag = el.tagName.toLowerCase();
       const itype = ((el as HTMLInputElement).type || "").toLowerCase();
       if (tag === "input" && ["hidden", "submit", "button", "image", "reset"].includes(itype)) continue;
-      if ((el as HTMLElement).offsetParent === null && itype !== "radio" && itype !== "checkbox") continue;
+      // Radios, checkboxes and file inputs are often hidden behind a styled control.
+      if ((el as HTMLElement).offsetParent === null && itype !== "radio" && itype !== "checkbox" && itype !== "file") continue;
       // skip ATS "autofill from resume / parse my CV" helper widgets (Ashby) — these
       // are convenience uploaders, not real application fields.
-      if ((el as Element).closest('[class*="autofill" i]')) continue;
+      // Only a real "autofill from resume" panel: a field's OWN class can contain
+      // "autofill" (Walmart's email box: class="… autofill-w…"), which is not one.
+      const af = (el as Element).parentElement?.closest('[class*="autofill" i]');
+      if (af && /autofill|parse|upload (your )?(resume|cv)|import/i.test(af.textContent || "")) continue;
+      // Site search bars are not application questions.
+      if ((el as Element).closest('[role="search"], form[role="search"]') || itype === "search") continue;
+      // Cookie / consent banner controls are not application questions.
+      if ((el as Element).closest('#onetrust-consent-sdk, #onetrust-banner-sdk, #onetrust-pc-sdk, #CybotCookiebotDialog, #usercentrics-root, #didomi-host, .osano-cm-window, .cky-consent-container, [class*="cky-"], #cookiescript_injected, .cc-window, #truste-consent-track, .qc-cmp2-container, [id*="cookie" i], [class*="cookie" i]')) continue;
 
       // react-select widgets render an extra internal/autosize <input> next to the
       // real role=combobox input. Keep ONLY the combobox; drop the dummy (it's the
@@ -187,5 +195,9 @@ export async function extractForm(ctx: Page | Frame): Promise<ExtractedForm> {
     return { title: document.title, fields };
   });
 
-  return { title: data.title, url: ctx.url(), fields: data.fields as ApplyField[] };
+  // A cookie choice that slipped through ("I do not consent to cookies") is not a question either.
+  // Honeypots are bot traps: filling one marks the application as spam.
+  const HONEYPOT = /honey ?pot|hp[-_]?(field|check)|bot[-_ ]?(trap|check)|leave (this )?(field )?(blank|empty)|do not (fill|enter)/i;
+  const fields = (data.fields as ApplyField[]).filter((f) => !/\bcookies?\b/i.test(f.label || "") && !HONEYPOT.test(`${f.label || ""} ${f.nativeName || ""} ${f.nativeId || ""}`));
+  return { title: data.title, url: ctx.url(), fields };
 }

@@ -27,35 +27,185 @@ export function statusBlock(status: number | null | undefined, headers: Record<s
   return null;
 }
 
+// Cookie / consent banners. Local fork: always choose the LEAST access the
+// banner allows (reject all / necessary only / save with optional categories
+// off), and accept only when accepting is the sole way past it.
 const CONSENT_ROOTS =
-  '#onetrust-banner-sdk, #CybotCookiebotDialog, #truste-consent-track, .qc-cmp2-container, #usercentrics-root, [id*="cookie" i][class*="banner" i], [class*="cookie-consent" i], [aria-label*="cookie" i]';
-const CONSENT_BUTTONS = [
-  "#onetrust-accept-btn-handler",
-  "#onetrust-button-accept-all",
-  "#CybotCookiebotDialogBodyLevelButtonLevelOptinAllowAll",
-  "#CybotCookiebotDialogBodyButtonAccept",
-  '.qc-cmp2-button[mode="primary"]',
-  "#truste-consent-button",
-];
+  '#onetrust-banner-sdk, #onetrust-consent-sdk, #CybotCookiebotDialog, #truste-consent-track, .qc-cmp2-container, #usercentrics-root, #didomi-host, .osano-cm-window, .cky-consent-container, #cookiescript_injected, .cc-window, #termly-code-snippet-support, [id*="cookie" i][class*="banner" i], [class*="cookie-consent" i], [class*="cookie-banner" i], [id*="cookie-banner" i], [aria-label*="cookie" i]';
 
-/** Auto-dismiss a cookie/consent overlay that covers the form (it only HIDES the
- *  form, it's never a hard block). Tries vendor buttons, then a generic accept. */
+/** Vendor "reject / necessary only" buttons (Playwright CSS pierces open shadow roots). */
+const CONSENT_REJECT = [
+  "#onetrust-reject-all-handler",
+  ".ot-pc-refuse-all-handler",
+  "#CybotCookiebotDialogBodyButtonDecline",
+  "#CybotCookiebotDialogBodyLevelButtonLevelOptinDeclineAll",
+  '[data-testid="uc-deny-all-button"]',
+  "#truste-consent-required",
+  "#didomi-notice-disagree-button",
+  ".osano-cm-denyAll",
+  ".cky-btn-reject",
+  '[data-tid="banner-decline"]',
+  ".iubenda-cs-reject-btn",
+  ".cmplz-deny",
+  ".cm-btn-decline",
+  "#cookiescript_reject",
+  ".cc-deny",
+  '.qc-cmp2-button[mode="secondary"]',
+];
+/** Vendor "save my choices" buttons, after optional categories are switched off. */
+const CONSENT_SAVE = ["#onetrust-pc-sdk .save-preference-btn-handler", "#CybotCookiebotDialogBodyLevelButtonLevelOptinAllowallSelection", '[data-testid="uc-save-button"]', ".cky-btn-preferences", "#didomi-consent-popup .didomi-button-standard"];
+const CONSENT_ACCEPT = ["#onetrust-accept-btn-handler", "#onetrust-button-accept-all", "#CybotCookiebotDialogBodyLevelButtonLevelOptinAllowAll", "#CybotCookiebotDialogBodyButtonAccept", '.qc-cmp2-button[mode="primary"]', "#truste-consent-button", '[data-testid="uc-accept-all-button"]', ".cky-btn-accept", "#didomi-notice-agree-button"];
+
+const REJECT_TEXT = /^(reject( all)?( cookies)?|decline( all)?( cookies)?|deny( all)?|refuse( all)?|disagree|i decline|no,? thanks|(use |allow |accept )?(only )?(strictly )?(necessary|essential|required) (cookies )?(only)?|necessary only|essential only|only necessary( cookies)?|only essential( cookies)?|continue without (accepting|agreeing)|opt out)$/i;
+const SETTINGS_TEXT = /^(cookie (settings|preferences)|manage (cookies|preferences|settings|choices|options)|customi[sz]e( settings)?|preferences|settings|more options|let me choose|show purposes)$/i;
+const SAVE_TEXT = /^(save( (my )?(choices|preferences|settings))?|confirm (my )?(choices|preferences|selection)|save and (close|exit)|allow selection|accept selected)$/i;
+const NOTICE_TEXT = /^(ok(ay)?|got it|i understand|understood|close|dismiss)$/i;
+const ACCEPT_TEXT = /^(accept|allow|agree|i agree|accept all( cookies)?|allow all( cookies)?|accept cookies|accept and (close|continue))$/i;
+
+type ConsentPick = "reject" | "settings" | "save" | "notice" | "close" | "accept";
+
+/**
+ * In every frame: find a visible button inside a cookie/consent container whose
+ * text matches `kind`, tag it, and return its frame + selector. The container is
+ * the nearest ancestor (6 levels) that talks about cookies, so form buttons
+ * ("Decline to answer") are never picked.
+ */
+async function consentButton(page: Page, kind: ConsentPick) {
+  const pattern = { reject: REJECT_TEXT, settings: SETTINGS_TEXT, save: SAVE_TEXT, notice: NOTICE_TEXT, accept: ACCEPT_TEXT, close: /^$/ }[kind];
+  for (const fr of page.frames()) {
+    const hit = await fr
+      .evaluate(
+        ({ src, flags, close }) => {
+          const re = new RegExp(src, flags);
+          const talksCookies = (el: Element | null) => {
+            for (let i = 0; el && i < 14; i++, el = el.parentElement) {
+              // Named for it (class="cookie-consent__button", id="onetrust-…"), or says so.
+              const name = `${el.id || ""} ${typeof el.className === "string" ? el.className : ""}`;
+              if (/cookie|onetrust|cookiebot|usercentrics|didomi|osano|truste|qc-cmp|cky-|cc-window|termly/i.test(name)) return true;
+              const t = (el as HTMLElement).innerText || "";
+              if (t.length < 4000 && /\bcookies?\b|tracking technologies/i.test(t)) return true;
+            }
+            return false;
+          };
+          const vis = (el: Element) => {
+            const r = (el as HTMLElement).getBoundingClientRect();
+            const st = getComputedStyle(el as HTMLElement);
+            return r.width > 0 && r.height > 0 && st.visibility !== "hidden" && st.display !== "none";
+          };
+          const els = Array.from(document.querySelectorAll('button, a, [role="button"], input[type="button"], input[type="submit"]'));
+          for (const el of els) {
+            if (!vis(el) || (el as HTMLButtonElement).disabled) continue;
+            const label = ((el as HTMLElement).innerText || (el as HTMLInputElement).value || el.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim();
+            const ok = close ? /^(close|dismiss|×|✕|x)$/i.test(label) || /close|dismiss/i.test(el.getAttribute("aria-label") || "") : re.test(label);
+            if (!ok || !talksCookies(el)) continue;
+            // Never a control that submits the application form itself.
+            if (el.closest("form") && /submit|apply/i.test(label)) continue;
+            el.setAttribute("data-co-consent", "1");
+            return label;
+          }
+          return null;
+        },
+        { src: pattern.source, flags: pattern.flags, close: kind === "close" },
+      )
+      .catch(() => null);
+    if (hit !== null) return { frame: fr, label: hit };
+  }
+  return null;
+}
+
+async function clickTagged(frame: Frame) {
+  const el = frame.locator('[data-co-consent="1"]').first();
+  await el.click({ timeout: 3000 }).catch(() => {});
+  await frame.evaluate(() => document.querySelectorAll("[data-co-consent]").forEach((e) => e.removeAttribute("data-co-consent"))).catch(() => {});
+}
+
+async function clickFirstVisible(page: Page, sels: string[]): Promise<boolean> {
+  for (const sel of sels) {
+    const b = page.locator(sel).first();
+    if ((await b.count().catch(() => 0)) && (await b.isVisible().catch(() => false))) {
+      await b.click({ timeout: 2500 }).catch(() => {});
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Switch off every optional consent toggle that is on (necessary ones are disabled). */
+async function optionalTogglesOff(page: Page) {
+  for (const fr of page.frames()) {
+    await fr
+      .evaluate(() => {
+        const roots = Array.from(document.querySelectorAll('#onetrust-pc-sdk, #CybotCookiebotDialog, [class*="cookie" i], [id*="cookie" i], [class*="consent" i], [id*="consent" i], [role="dialog"]'));
+        for (const r of roots) {
+          if (!/cookie|consent|privacy/i.test((r as HTMLElement).innerText || "")) continue;
+          for (const box of Array.from(r.querySelectorAll('input[type="checkbox"], [role="switch"]'))) {
+            const input = box as HTMLInputElement;
+            const on = input.checked ?? box.getAttribute("aria-checked") === "true";
+            const disabled = input.disabled || box.getAttribute("aria-disabled") === "true";
+            if (on && !disabled) (box as HTMLElement).click();
+          }
+        }
+      })
+      .catch(() => {});
+  }
+}
+
+const bannerStillThere = async (page: Page) => {
+  const root = page.locator(CONSENT_ROOTS).first();
+  return (await root.count().catch(() => 0)) > 0 && (await root.isVisible().catch(() => false));
+};
+
+/**
+ * Dismiss a cookie / consent banner with the least access it allows:
+ * reject all / necessary only → settings with optional categories off → a
+ * plain notice ("OK", close ✕) → accept only as the last resort. Never a hard
+ * block; safe to call on every page.
+ */
 export async function dismissConsent(page: Page): Promise<ApplyIssue[]> {
+  const done = (how: string): ApplyIssue[] => [{ level: "info", code: "consent-dismissed", message: `Cookie banner: ${how}.` }];
   try {
-    const root = page.locator(CONSENT_ROOTS).first();
-    if (!(await root.count().catch(() => 0))) return [];
-    if (!(await root.isVisible().catch(() => false))) return [];
-    for (const sel of CONSENT_BUTTONS) {
-      const b = page.locator(sel).first();
-      if ((await b.count().catch(() => 0)) && (await b.isVisible().catch(() => false))) {
-        await b.click({ timeout: 2000 }).catch(() => {});
-        return [{ level: "info", code: "consent-dismissed", message: "Dismissed a cookie banner to reach the form." }];
+    // 1) Reject / necessary only.
+    if (await clickFirstVisible(page, CONSENT_REJECT)) return done("rejected optional cookies");
+    let b = await consentButton(page, "reject");
+    if (b) {
+      await clickTagged(b.frame);
+      return done(`chose "${b.label}"`);
+    }
+    // 2) Preferences: open, switch optional categories off, save.
+    b = await consentButton(page, "settings");
+    if (b) {
+      await clickTagged(b.frame);
+      await page.waitForTimeout(800);
+      if (await clickFirstVisible(page, CONSENT_REJECT)) return done("rejected optional cookies in the settings");
+      const r = await consentButton(page, "reject");
+      if (r) {
+        await clickTagged(r.frame);
+        return done(`chose "${r.label}" in the settings`);
+      }
+      await optionalTogglesOff(page);
+      if (await clickFirstVisible(page, CONSENT_SAVE)) return done("saved with only necessary cookies");
+      const sv = await consentButton(page, "save");
+      if (sv) {
+        await clickTagged(sv.frame);
+        return done("saved with only necessary cookies");
       }
     }
-    const g = page.getByRole("button", { name: /^(accept|allow|agree|got it|i agree|accept all)/i }).first();
-    if (await g.count().catch(() => 0)) {
-      await g.click({ timeout: 2000 }).catch(() => {});
-      return [{ level: "info", code: "consent-dismissed", message: "Dismissed a cookie banner to reach the form." }];
+    // 3) A notice with no choice: acknowledge or close it.
+    for (const kind of ["notice", "close"] as const) {
+      b = await consentButton(page, kind);
+      if (b) {
+        await clickTagged(b.frame);
+        await page.waitForTimeout(300);
+        if (!(await bannerStillThere(page))) return done(kind === "close" ? "closed it without accepting" : `acknowledged ("${b.label}")`);
+      }
+    }
+    // 4) Accepting is the only way past it.
+    if (!(await bannerStillThere(page)) && !(await consentButton(page, "accept"))) return [];
+    if (await clickFirstVisible(page, CONSENT_ACCEPT)) return [{ level: "info", code: "consent-dismissed", message: "Cookie banner: it had no reject option, so it was accepted to reach the form." }];
+    b = await consentButton(page, "accept");
+    if (b) {
+      await clickTagged(b.frame);
+      return [{ level: "info", code: "consent-dismissed", message: `Cookie banner: it had no reject option, so "${b.label}" was clicked to reach the form.` }];
     }
   } catch {
     /* never let consent handling break the open */
@@ -186,20 +336,35 @@ export async function tryApplyTrigger(page: Page): Promise<boolean | { blocked: 
       const href = await atsLink.getAttribute("href").catch(() => null);
       if (href && /^https?:\/\//i.test(href) && !/submit/i.test(href)) {
         const blocked = await blockedTriggerHref(page, href);
-        if (blocked) return { blocked };
-        const before = urlSnapshot(page);
-        await page.goto(href, { waitUntil: "domcontentloaded", timeout: 30_000 }).catch(() => {});
-        const landed = await blockedAfterAction(page, before, false);
-        if (landed) return { blocked: landed };
-        return { followed: before };
+        // Local fork: a careers page also links to OTHER portals ("check your
+        // application status" on Workday). Such a link is not this job's Apply
+        // button: skip it (step 2 finds the real one) unless it says Apply.
+        const text = await Promise.resolve()
+          .then(() => atsLink.innerText())
+          .catch(() => null);
+        const notApply = typeof text === "string" && !/\bapply\b|start (your |my )?application/i.test(text);
+        if (blocked && !notApply) return { blocked };
+        if (!blocked) {
+          const before = urlSnapshot(page);
+          await page.goto(href, { waitUntil: "domcontentloaded", timeout: 30_000 }).catch(() => {});
+          const landed = await blockedAfterAction(page, before, false);
+          if (landed) return { blocked: landed };
+          return { followed: before };
+        }
       }
     }
     // 2) Otherwise click a visible Apply CTA (never a submit). dropNewTabs() has
     //    already neutralised target=_blank / window.open so it stays in-tab.
-    const t = page
+    let t = page
       .getByRole("button", { name: /apply|start application|begin application/i })
       .or(page.getByRole("link", { name: /apply/i }))
       .first();
+    if (!((await t.count().catch(() => 0)) && (await t.isVisible().catch(() => false)))) {
+      // Local fork: the first match is often a hidden duplicate (the mobile
+      // layout's button); use the first VISIBLE Apply control instead.
+      const visible = await firstVisibleApply(page);
+      if (visible) t = visible;
+    }
     if ((await t.count().catch(() => 0)) && (await t.isVisible().catch(() => false))) {
       const label = (await t.innerText().catch(() => "")).toLowerCase();
       if (/submit|applied|withdraw/.test(label)) return false;
@@ -207,7 +372,7 @@ export async function tryApplyTrigger(page: Page): Promise<boolean | { blocked: 
       const blocked = await blockedTriggerHref(page, href);
       if (blocked) return { blocked };
       const before = urlSnapshot(page);
-      await t.click({ timeout: 3000 }).catch(() => {});
+      await t.click({ timeout: 8000 }).catch(() => t.evaluate((e) => (e as HTMLElement).click()).catch(() => {}));
       const landed = await blockedAfterAction(page, before, true);
       if (landed) return { blocked: landed };
       return { followed: before };
@@ -216,6 +381,20 @@ export async function tryApplyTrigger(page: Page): Promise<boolean | { blocked: 
     /* ignore */
   }
   return false;
+}
+
+/** First visible "Apply" / "Start application" control on the page (local fork). */
+async function firstVisibleApply(page: Page) {
+  const APPLY = /^(apply( now| online| for (this|the) (job|position|role))?|start (your |my )?application|begin (your )?application|i'?m interested|apply to (this )?job)$/i;
+  const cands = page.locator('button, a, [role="button"], input[type="button"]');
+  const n = Math.min(await cands.count().catch(() => 0), 400);
+  for (let i = 0; i < n; i++) {
+    const c = cands.nth(i);
+    if (!(await c.isVisible().catch(() => false))) continue;
+    const label = ((await c.innerText().catch(() => "")) || (await c.getAttribute("aria-label").catch(() => "")) || (await c.getAttribute("value").catch(() => "")) || "").replace(/\s+/g, " ").trim();
+    if (APPLY.test(label)) return c;
+  }
+  return null;
 }
 
 /** When extraction yields 0 fields, classify WHY so we abort with the RIGHT

@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
+import { Fragment } from "react";
 import { usePathname } from "next/navigation";
 import { Menu, X } from "lucide-react";
 import { cn } from "@/lib/cn";
@@ -164,9 +165,11 @@ export function MobileNav({ followupsEnabled }: { followupsEnabled: boolean }) {
         </div>
 
         <nav className="flex flex-col gap-1 px-3">
-          {visibleNavItems(followupsEnabled).map(({ href, label, icon: Icon, chip }) => {
+          {visibleNavItems(followupsEnabled).map(({ href, label, icon: Icon, chip, section }) => {
             const active = isActivePath(href, pathname);
             return (
+<Fragment key={href}>
+{section && <div className="mt-4 mb-1 px-3 text-[10px] font-semibold uppercase tracking-wider text-faint">{section}</div>}
               <Link
                 key={href}
                 href={href}
@@ -185,6 +188,7 @@ export function MobileNav({ followupsEnabled }: { followupsEnabled: boolean }) {
                   </span>
                 )}
               </Link>
+</Fragment>
             );
           })}
         </nav>

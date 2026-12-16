@@ -7,6 +7,8 @@ import { reportNumberFor } from "@/lib/apply-checklist.mjs";
 import { readCvDiskState } from "@/lib/read-cv-disk";
 import { parseReport } from "@/lib/format";
 import { missingTrackedJob } from "@/lib/job-route.mjs";
+import { autoapplyRecordFor } from "@/lib/autoapply/tracker-record";
+import { AutoapplyRecordPanel } from "@/components/autoapply/autoapply-record";
 
 export const dynamic = "force-dynamic";
 
@@ -30,7 +32,16 @@ export default async function ReportPage({ params, searchParams }: {
   const reportNum = reportNumberFor(id, app, report?.file ?? null);
   const disk = await readCvDiskState(id, companyName, (app?.pdf ?? "").includes("✅"), reportNum);
   const pdfFileReady = disk.exists;
+  // Local fork: applications sent by Auto-apply show their JD, skills, resume and status.
+  let aa = null;
+  try {
+    aa = autoapplyRecordFor(id, app?.url);
+  } catch {
+    aa = null;
+  }
   return (
+    <>
+    {aa && <div className="px-4 pt-6 sm:px-6"><AutoapplyRecordPanel r={aa} /></div>}
     <ReportView
       id={id}
       app={app}
@@ -44,5 +55,6 @@ export default async function ReportPage({ params, searchParams }: {
       applyHref={`/pipeline/${encodeURIComponent(id)}/apply${query ? `?${query}` : ""}`}
       reportNum={reportNum}
     />
+    </>
   );
 }

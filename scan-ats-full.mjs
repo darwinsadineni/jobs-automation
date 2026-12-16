@@ -55,7 +55,7 @@
  */
 
 import { captureWorkplaceEvidence } from './providers/_country.mjs';
-import { readFileSync, writeFileSync, existsSync, mkdirSync, statSync, unlinkSync, createReadStream, createWriteStream } from 'fs';
+import { appendFileSync, readFileSync, writeFileSync, existsSync, mkdirSync, statSync, unlinkSync, createReadStream, createWriteStream } from 'fs';
 import { finished } from 'node:stream/promises';
 import { createGunzip, createGzip } from 'node:zlib';
 import { createHash } from 'crypto';
@@ -186,6 +186,7 @@ function validCheckpointCurrent(cur) {
 export function checkpointCompatible(cp, opts) {
   return Boolean(cp)
     && !opts.shuffle
+    && !opts.shard
     && JSON.stringify(cp.ats) === JSON.stringify(opts.ats)
     && (cp.limit ?? null) === (opts.limit === Infinity ? null : opts.limit)
     && cp.includeUndated === opts.includeUndated;
@@ -491,12 +492,12 @@ export const SOURCES = {
 const KNOWN_FLAGS = [
   '--since', '--limit', '--ats', '--seeds', '--history-seeds', '--probe-unknown-hosts', '--dry-run', '--liveness',
   '--verbose', '--md-out', '--json', '--include-undated', '--include-blacklisted',
-  '--shuffle', '--resume', '--help', '-h',
+  '--shuffle', '--resume', '--shard', '--help', '-h',
 ];
 
 // Flags that consume the next argv token as a value (space-separated form —
 // the `--flag=value` form is self-contained and never needs this).
-const VALUE_FLAGS = ['--since', '--limit', '--ats', '--seeds', '--md-out'];
+const VALUE_FLAGS = ['--since', '--limit', '--ats', '--seeds', '--md-out', '--shard'];
 
 const USAGE = `Usage:
   node scan-ats-full.mjs                      # scan all ATS directories, last 3 days
@@ -512,7 +513,24 @@ const USAGE = `Usage:
   node scan-ats-full.mjs --verbose            # log per-board fetch failures
   node scan-ats-full.mjs --md-out <dir>       # also write a dated markdown digest to <dir>
   node scan-ats-full.mjs --resume             # continue an interrupted sweep from its checkpoint
+  node scan-ats-full.mjs --shard 3/24         # only slice 3 of 24 of every directory (rolling full coverage)
   node scan-ats-full.mjs --help               # print this usage block and exit`;
+
+// Local fork: --shard i/n keeps the companies whose stable hash falls in slice
+// i of n. Running slices 0..n-1 in turn reads every company in every directory
+// once per pass, in small runs (a rolling sweep instead of random samples).
+export function parseShard(raw) {
+  if (raw == null) return null;
+  const m = /^(\d{1,3})\/(\d{1,3})$/.exec(String(raw).trim());
+  if (!m || Number(m[2]) < 1 || Number(m[1]) >= Number(m[2])) {
+    console.error(`Error: --shard expects i/n with 0 <= i < n (e.g. 3/24), got "${raw}"`);
+    process.exit(1);
+  }
+  return { i: Number(m[1]), n: Number(m[2]) };
+}
+export function shardOf(item, n) {
+  return createHash('md5').update(JSON.stringify(item)).digest().readUInt32BE(0) % n;
+}
 
 export function parseArgs(argv) {
   const args = argv.slice(2);
@@ -617,6 +635,7 @@ export function parseArgs(argv) {
     includeBlacklisted: args.includes('--include-blacklisted'),
     shuffle: args.includes('--shuffle'),
     resume: args.includes('--resume'),
+    shard: parseShard(valueOf('--shard')),
   };
 }
 
@@ -1153,6 +1172,15 @@ export function keepAndMaybeEmit(job, source, sink, blacklist, opts) {
   sink.push(kept);
   const live = filterBlacklistedOffers([kept], blacklist, { includeBlacklisted: opts.includeBlacklisted });
   if (live.offers.length) emitLiveOffer(live.offers[0], source, { json: opts.json });
+  // Local fork: CAREER_OPS_LIVE_OFFERS=<file> also appends each kept posting
+  // there as it is found, so the web page can list a running scan's jobs.
+  if (live.offers.length && process.env.CAREER_OPS_LIVE_OFFERS && !opts.dryRun) {
+    try {
+      appendFileSync(process.env.CAREER_OPS_LIVE_OFFERS, `${formatLiveOfferLine(live.offers[0], source)}\n`);
+    } catch {
+      /* the live list is a convenience; the scan result is unaffected */
+    }
+  }
 }
 
 // ── VC portfolio seed scan ──────────────────────────────────────────
@@ -1627,7 +1655,7 @@ async function main() {
   const seedsSummary = opts.seeds.length ? `seeds: ${opts.seeds.join(', ')}` : '';
   const historySummary = opts.historySeeds ? 'history seeds' : '';
   const sourcesSummary = [atsSummary, seedsSummary, historySummary].filter(Boolean).join(' | ');
-  log(`Reverse ATS scan — ${sourcesSummary} | since ${opts.sinceDays}d${opts.limit < Infinity ? ` | limit ${opts.limit}/ats` : ''}${opts.shuffle ? ' | shuffled' : ''}${opts.includeUndated ? ' | +undated' : ''}${opts.liveness ? ' | liveness' : ''}${domainFilter ? ' | domain gate' : ''}${opts.dryRun ? ' | DRY RUN' : ''}`);
+  log(`Reverse ATS scan — ${sourcesSummary} | since ${opts.sinceDays}d${opts.limit < Infinity ? ` | limit ${opts.limit}/ats` : ''}${opts.shuffle ? ' | shuffled' : ''}${opts.shard ? ` | slice ${opts.shard.i}/${opts.shard.n}` : ''}${opts.includeUndated ? ' | +undated' : ''}${opts.liveness ? ' | liveness' : ''}${domainFilter ? ' | domain gate' : ''}${opts.dryRun ? ' | DRY RUN' : ''}`);
 
   // extraTokensFor: a historical scan-history.tsv row records the URL it was
   // FIRST seen on, so without this a Workday requisition seen last run under
@@ -1886,7 +1914,13 @@ async function main() {
     // A source that restarts on resume never compares fingerprints, and its
     // list carries every kept posting, so it is not hashed.
     const datasetHash = source.restartOnResume ? null : datasetFingerprint(list);
-    const entriesAll = sampleCompanies(list, opts.limit, opts.shuffle).map(source.toEntry).filter(Boolean);
+    // --shard: a one-feed source (Workable) is read whole in slice 0 only.
+    if (opts.shard && source.restartOnResume && opts.shard.i !== 0) {
+      log(`\n⚙  ${name} — read in slice 0 of the rolling sweep, skipping`);
+      continue;
+    }
+    const pool = opts.shard && !source.restartOnResume ? list.filter((x) => shardOf(x, opts.shard.n) === opts.shard.i) : list;
+    const entriesAll = sampleCompanies(pool, opts.limit, opts.shuffle).map(source.toEntry).filter(Boolean);
 
     let startAt = 0;
     if (checkpoint && checkpoint.current?.name === name && source.restartOnResume) {

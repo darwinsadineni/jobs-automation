@@ -124,9 +124,16 @@ export function buildScanCommand(job) {
     ? filters.ats.join(",")
     : "greenhouse,lever,ashby,workday";
   const limit = numericFilter(filters.limitPerAts, 150, 50, 500);
+  // Local fork: `filters.shuffle` samples a different random set of companies
+  // each run. Without it a capped scan reads the same first N companies
+  // (alphabetical) every time, so repeated scans find nothing new.
   return {
     script: "scan-ats-full.mjs",
-    args: ["--since", String(sinceDays), "--ats", ats, "--limit", String(limit), "--json"],
+    // `filters.shard` ("i/n", Auto-apply's rolling sweep): one slice of every
+    // directory, read whole, in place of a capped sample.
+    args: typeof filters.shard === "string" && /^\d{1,3}\/\d{1,3}$/.test(filters.shard)
+      ? ["--since", String(sinceDays), "--ats", ats, "--shard", filters.shard, "--json"]
+      : ["--since", String(sinceDays), "--ats", ats, "--limit", String(limit), ...(filters.shuffle === true ? ["--shuffle"] : []), "--json"],
   };
 }
 
@@ -212,7 +219,7 @@ export function executeJob(root, job, options = {}) {
             ...(process.env.CAREER_OPS_PROFILE?.trim() ? { CAREER_OPS_PROFILE: getProfilePath(root) } : {}),
           },
           encoding: "utf8",
-          timeout: SCAN_TIMEOUT_MS,
+          timeout: options.timeoutMs || SCAN_TIMEOUT_MS,
           maxBuffer: MAX_OUTPUT_BYTES,
           windowsHide: true,
         },
@@ -228,7 +235,7 @@ export function executeJob(root, job, options = {}) {
           message: `Scan finished with ${rolesFound} matching role${rolesFound === 1 ? "" : "s"}.`,
         };
       }
-      lastError = scanFailureMessage(result, { timeoutMs: SCAN_TIMEOUT_MS });
+      lastError = scanFailureMessage(result, { timeoutMs: options.timeoutMs || SCAN_TIMEOUT_MS });
       if (result.error?.code === "ETIMEDOUT") {
         finalAttempt = attempt;
         break;
@@ -289,6 +296,14 @@ async function takeDueJob(storePath) {
   });
 }
 
+// Local fork: `--since N` overrides the job's "posted within" window for this
+// one manual run (Auto-apply page: 24h / 3d / 7d / 14d). The stored job keeps its own.
+function requestedSince(args) {
+  const index = args.indexOf("--since");
+  const n = index >= 0 ? Number(args[index + 1]) : NaN;
+  return Number.isFinite(n) && n >= 1 && n <= 60 ? Math.round(n) : null;
+}
+
 function requestedJobId(args) {
   const index = args.indexOf("--job");
   return index >= 0 ? args[index + 1] || null : null;
@@ -330,7 +345,26 @@ async function main() {
 
       if (!claim) return { status: "idle" };
 
-      const result = executeJob(root, claim.job);
+      const argv = process.argv.slice(2);
+      const since = manualJobId ? requestedSince(argv) : null;
+      // Local fork: Auto-apply's scans also pass --shuffle (a different random
+      // sample of companies each run) and --limit N (companies per ATS).
+      const limitIdx = argv.indexOf("--limit");
+      const limit = manualJobId && limitIdx >= 0 ? Number(argv[limitIdx + 1]) : NaN;
+      const overrides = {
+        ...(since ? { sinceDays: since } : {}),
+        ...(manualJobId && argv.includes("--shuffle") ? { shuffle: true } : {}),
+        ...(manualJobId && /^\d{1,3}\/\d{1,3}$/.test(argv[argv.indexOf("--shard") + 1] || "") && argv.includes("--shard") ? { shard: argv[argv.indexOf("--shard") + 1] } : {}),
+        ...(Number.isFinite(limit) && limit >= 50 && limit <= 500 ? { limitPerAts: Math.round(limit) } : {}),
+        // --ats a,b,c: the job boards to read for this run (Auto-apply adds
+        // Workable, BambooHR and Paylocity to the Explorer's four).
+        ...(manualJobId && argv.indexOf("--ats") >= 0 && /^[a-z,]+$/.test(argv[argv.indexOf("--ats") + 1] || "") ? { ats: argv[argv.indexOf("--ats") + 1].split(",").filter(Boolean) } : {}),
+      };
+      const runJob = Object.keys(overrides).length ? { ...claim.job, filters: { ...(claim.job.filters || {}), ...overrides } } : claim.job;
+      // Local fork: Auto-apply's bigger sweeps pass --timeout-min N (5-55).
+      const tIdx = argv.indexOf("--timeout-min");
+      const tMin = manualJobId && tIdx >= 0 ? Number(argv[tIdx + 1]) : NaN;
+      const result = executeJob(root, runJob, Number.isFinite(tMin) && tMin >= 5 && tMin <= 55 ? { timeoutMs: Math.round(tMin) * 60_000 } : {});
       await recordCompletion(storePath, claim, result);
       if (result.state === "failed") throw new Error(result.message);
       return { status: "success", jobId: claim.job.id, ...result };

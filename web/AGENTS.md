@@ -22,6 +22,31 @@ before changing anything under `web/`.
    The browser is the Playwright session from `apply-scope.mjs`. Do not attach to
    the user's open Chrome, read `DevToolsActivePort`, or pass a remote-debugging port.
 
+> **LOCAL FORK EXCEPTION (2026-11-11, extended 2026-11-12, owner's decision).**
+> This checkout adds an auto-apply flow (`/autoapply`, `src/lib/autoapply/`,
+> `src/app/api/autoapply/`) whose `submit.ts` clicks Submit. At the owner's
+> explicit request, `runner.ts` auto-submits a freshly filled application when
+> nothing needs a person (toggle "Auto-submit when everything is filled" on the
+> page; `data/autoapply/settings.json`). Every browser job runs through one
+> server-side queue. `submit.ts` re-clicks only while the form is visibly still
+> showing validation errors (nothing sent) and never after an uncertain submit.
+> Workday postings go through `src/lib/autoapply/workday.ts`, which creates or
+> signs in to a per-tenant candidate account (password in the macOS Keychain,
+> service "career-ops-workday"), verifies it from the email link, fills each
+> step and submits only when auto-submit is on.
+> Search runs as a continuous rolling sweep (`autopilot.ts`, `continuous`):
+> `scan-ats-full.mjs --shard i/n` reads one stable slice of every company
+> directory per run, so all ~49,000 companies are checked once per pass.
+> Applications are orchestrated by Claude (`agent-apply.ts`, setting
+> `orchestrator`; "classic" keeps the scripted flow): each turn Claude reads the
+> page and returns actions (fill, click, upload, password, code, submit …); the
+> code only performs them and enforces the rules in `agent-util.mjs`. Account
+> passwords live in the Keychain (`accounts.ts`, service "career-ops-accounts")
+> and are typed by the app, never shown to the model; human checks are never
+> touched (`human-check.ts`).
+> The interactive Apply page and `submit-guard.mjs` are unchanged. See
+> `../../AUTOAPPLY_PLAN.md`.
+
 ## A missing file is not a malformed file
 
 Treating a parse error as "not there yet" is how a user's config gets overwritten

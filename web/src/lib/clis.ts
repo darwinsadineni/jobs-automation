@@ -77,6 +77,28 @@ export const KNOWN: CliSpec[] = [
   { id: "omp", name: "Oh My Pi", bin: "omp", run: "omp -p", url: "https://github.com/can1357/oh-my-pi", args: (p) => ["-p", p] },
 ];
 
+/** `<home>/.vscode/extensions/anthropic.claude-code-<newest>/resources/native-binary`, or null. */
+export function newestVscodeClaudeDir(home: string): string | null {
+  const root = path.join(home, ".vscode", "extensions");
+  let names: string[];
+  try {
+    names = fs.readdirSync(root).filter((n) => n.startsWith("anthropic.claude-code-"));
+  } catch {
+    return null;
+  }
+  const ver = (n: string) => (n.match(/(\d+)\.(\d+)\.(\d+)/) || []).slice(1).map(Number);
+  names.sort((a, b) => {
+    const [x, y] = [ver(a), ver(b)];
+    for (let i = 0; i < 3; i++) if ((x[i] ?? 0) !== (y[i] ?? 0)) return (x[i] ?? 0) - (y[i] ?? 0);
+    return 0;
+  });
+  for (const n of names.reverse()) {
+    const dir = path.join(root, n, "resources", "native-binary");
+    if (fs.existsSync(path.join(dir, "claude"))) return dir;
+  }
+  return null;
+}
+
 function searchDirs(): string[] {
   const home = os.homedir();
   const extra = [
@@ -102,6 +124,11 @@ function searchDirs(): string[] {
       path.join(appData, "npm"), // npm global prefix on Windows
     );
   }
+  // Local fork addition: Claude Code installed only as the VS Code extension
+  // ships its CLI inside the extension folder, which is never on PATH. Search
+  // the newest installed version's bundled binary last.
+  const vscodeClaude = newestVscodeClaudeDir(home);
+  if (vscodeClaude) extra.push(vscodeClaude);
   const fromPath = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
   return [...new Set([...fromPath, ...extra])];
 }

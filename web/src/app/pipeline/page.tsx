@@ -1,7 +1,10 @@
 import { Suspense } from "react";
-import { pdfReadyForReport, pipelineSummary, readTrackerShape, withCloseDates, type InboxJob } from "@/lib/career-ops";
+import { careerOpsRoot, pdfReadyForReport, pipelineSummary, readTrackerShape, withCloseDates, type InboxJob } from "@/lib/career-ops";
 import { reportNumberFromCell } from "@/lib/apply/cv-selection.mjs";
+import fs from "node:fs";
+import path from "node:path";
 import { pendingInbox } from "@/lib/inbox-pending.mjs";
+import { autoapplyUrls, withoutAutoapplied } from "@/lib/known-jobs.mjs";
 import { PipelineView } from "@/components/pipeline-view";
 import { pipelineTab } from "@/lib/pipeline-navigation.mjs";
 import { scorePosting } from "@/lib/core/inbox-rank.mjs";
@@ -17,7 +20,14 @@ export default async function PipelinePage({ searchParams }: { searchParams: Pro
   const summary = pipelineSummary();
   const applications = await withCloseDates(summary.applications);
   const { inbox } = summary;
-  const pending = pendingInbox(inbox);
+  // Local fork: postings already taken into Auto-apply are not shown again.
+  let queueJson = "";
+  try {
+    queueJson = fs.readFileSync(path.join(careerOpsRoot(), "data", "autoapply", "queue.json"), "utf8");
+  } catch {
+    /* no auto-apply queue yet */
+  }
+  const pending = withoutAutoapplied(pendingInbox(inbox), autoapplyUrls(queueJson));
   const fitted = onInbox ? withInboxFit(pending) : null;
   const trackerShape = readTrackerShape();
   // Tracker row numbers whose tailored CV is indexed (data/pdf-index.tsv) AND on

@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { Fragment } from "react";
 import { usePathname } from "next/navigation";
 import { cn } from "@/lib/cn";
 import { CoMark } from "@/components/co-mark";
@@ -16,6 +17,7 @@ import { ExploreProvider } from "@/components/explore/explore-provider";
 import { FirstScoreView } from "@/components/explore/first-score-view";
 import { BetaBanner } from "@/components/beta/beta-banner";
 import { WorkerPills } from "@/components/jobs/worker-pills";
+import { AutoapplyPill } from "@/components/autoapply/autoapply-pill";
 import { UsageMeter } from "@/components/usage-meter";
 import { instrumentSerif } from "@/lib/fonts";
 import { visibleNavItems, isActivePath } from "@/lib/nav-items";
@@ -44,9 +46,11 @@ export function AppShell({ children, followupsEnabled }: { children: React.React
           </Link>
           <CommandPalette followupsEnabled={followupsEnabled} />
           <nav className="flex flex-col gap-1">
-            {visibleNavItems(followupsEnabled).map(({ href, label, icon: Icon, chip }) => {
+            {visibleNavItems(followupsEnabled).map(({ href, label, icon: Icon, chip, section }) => {
               const active = isActivePath(href, pathname);
               return (
+<Fragment key={href}>
+{section && <div className="mt-4 mb-1 px-3 text-[10px] font-semibold uppercase tracking-wider text-faint">{section}</div>}
                 <Link
                   key={href}
                   href={href}
@@ -65,11 +69,13 @@ export function AppShell({ children, followupsEnabled }: { children: React.React
                     </span>
                   )}
                 </Link>
+</Fragment>
               );
             })}
           </nav>
 
           <WorkerPills />
+          <AutoapplyPill />
 
           <div className="mt-auto space-y-3 pb-16 pt-4 md-tall:pb-40">
             <UsageMeter />
