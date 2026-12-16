@@ -1,0 +1,11 @@
+# Personal data: never commit
+resumes/*
+!resumes/README.md
+autoapply/data/
+
+# career-ops/ is its own git repository (a fork of career-ops-hq/career-ops)
+career-ops/
+
+# macOS / editor noise
+.DS_Store
+**/.DS_Store
